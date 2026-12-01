@@ -379,28 +379,72 @@ struct ImageInfoTests {
 
 /// Records the request and answers with a scripted response.
 private final class ImagesStub: URLProtocol {
-    struct Reply {
+    struct Reply: Sendable {
         var status: Int
         var headers: [String: String]
         var body: Data
     }
 
+    // URLProtocol is not Sendable. Transfer only one response callback per
+    // request; shared script and pending-request state stay behind the lock.
+    private struct Pending: @unchecked Sendable {
+        var stub: ImagesStub
+        var reply: Reply
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var reply = Reply(status: 200, headers: [:], body: Data())
+    nonisolated(unsafe) private static var repliesByPrompt: [String: Reply] = [:]
     nonisolated(unsafe) private static var seen: [Seen] = []
+    nonisolated(unsafe) private static var pending: [Pending] = []
+    nonisolated(unsafe) private static var awaitingRequests = 1
+    nonisolated(unsafe) private static var waveID = UUID()
+    nonisolated(unsafe) private static var expired = false
 
     struct Seen {
         var url: URL
+        var method: String?
         var contentType: String?
         var auth: String?
         var body: Data
     }
 
-    static func script(_ reply: Reply) {
+    static func script(_ reply: Reply, awaitingRequests: Int = 1, repliesByPrompt: [String: Reply] = [:]) {
+        cancelPendingRequests()
         lock.lock()
-        defer { lock.unlock() }
         self.reply = reply
+        self.repliesByPrompt = repliesByPrompt
+        self.awaitingRequests = awaitingRequests
+        expired = false
         seen = []
+        let identifier = waveID
+        lock.unlock()
+        if awaitingRequests > 1 {
+            // A missing arrival must fail the wave rather than strand URLSession tasks.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { expireWave(identifier) }
+        }
+    }
+
+    static func cancelPendingRequests() {
+        lock.lock()
+        let waiting = pending
+        pending = []
+        waveID = UUID()
+        lock.unlock()
+        for request in waiting { request.stub.fail(.cancelled) }
+    }
+
+    private static func expireWave(_ identifier: UUID) {
+        lock.lock()
+        guard waveID == identifier else {
+            lock.unlock()
+            return
+        }
+        expired = true
+        let waiting = pending
+        pending = []
+        lock.unlock()
+        for request in waiting { request.stub.fail(.timedOut) }
     }
 
     static var requests: [Seen] {
@@ -424,16 +468,46 @@ private final class ImagesStub: URLProtocol {
             }
             stream.close()
         }
+        let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let prompt = json?["prompt"] as? String ?? ""
         Self.lock.lock()
         Self.seen.append(Seen(
             url: request.url!,
+            method: request.httpMethod,
             contentType: request.value(forHTTPHeaderField: "Content-Type"),
             auth: request.value(forHTTPHeaderField: "Authorization"),
             body: body
         ))
-        let reply = Self.reply
+        let pending = Pending(stub: self, reply: Self.repliesByPrompt[prompt] ?? Self.reply)
+        let expired = Self.expired
+        let deferred = Self.awaitingRequests > 1
+        var ready: [Pending] = []
+        if !expired {
+            if deferred {
+                Self.pending.append(pending)
+                if Self.pending.count == Self.awaitingRequests {
+                    ready = Self.pending
+                    Self.pending = []
+                    Self.awaitingRequests = 1
+                    Self.waveID = UUID()
+                }
+            } else {
+                ready = [pending]
+            }
+        }
         Self.lock.unlock()
 
+        if expired { fail(.timedOut) }
+        for waiting in ready {
+            if deferred {
+                DispatchQueue.global().async { waiting.stub.respond(waiting.reply) }
+            } else {
+                waiting.stub.respond(waiting.reply)
+            }
+        }
+    }
+
+    private func respond(_ reply: Reply) {
         let response = HTTPURLResponse(
             url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: reply.headers
         )!
@@ -442,17 +516,24 @@ private final class ImagesStub: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    private func fail(_ code: URLError.Code) {
+        client?.urlProtocol(self, didFailWithError: URLError(code))
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        Self.pending.removeAll { $0.stub === self }
+        Self.lock.unlock()
+    }
 }
 
 @Suite("Images API client", .serialized)
 struct ImagesClientTests {
     private func makeClient() -> OpenAI {
-        let api = OpenAI(credential: Credential.bearer("sk-test"))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ImagesStub.self]
-        api.session = URLSession(configuration: configuration)
-        return api
+        configuration.timeoutIntervalForResource = 10
+        return OpenAI(credential: Credential.bearer("sk-test"), configuration: configuration)
     }
 
     private let okBody = Data(
@@ -518,6 +599,65 @@ struct ImagesClientTests {
             #expect(error.param == "size")
             #expect(error.requestID == "req_bad")
             #expect(error.description.contains("req_bad"))
+        }
+    }
+
+    @Test("first image responses decode concurrently on a fresh shared provider", arguments: [200, 400])
+    func concurrentFirstResponses(status: Int) async throws {
+        defer { ImagesStub.cancelPendingRequests() }
+        let sizes = ["1536x864", "1024x1024", "1024x1536"]
+        let qualities = ["low", "medium", "high"]
+        for round in 0..<8 {
+            let jobs = (0..<3).map {
+                ImageBatchJob(request: ImageRequest(prompt: "round-\(round)-job-\($0)"), out: "\($0).png")
+            }
+            let replies = Dictionary(uniqueKeysWithValues: jobs.enumerated().map { index, job in
+                let bytes = Data([UInt8(round), UInt8(index), 2]).base64EncodedString()
+                let body = status == 200
+                    ? """
+                    {"data":[{"b64_json":"\(bytes)"}],"size":"\(sizes[index])","quality":"\(qualities[index])"}
+                    """
+                    : """
+                    {"error":{"message":"bad job \(index)","type":"invalid_request_error","code":"invalid_size"}}
+                    """
+                return (job.request.prompt, ImagesStub.Reply(
+                    status: status, headers: ["x-request-id": "req_\(round)_\(index)"], body: Data(body.utf8)
+                ))
+            })
+            ImagesStub.script(.init(status: status, headers: [:], body: Data()),
+                              awaitingRequests: 3, repliesByPrompt: replies)
+            // Do not access either coder before the three HTTP responses are released together.
+            let api = makeClient()
+            let results = await api.generateImageBatch(jobs, concurrency: 3)
+
+            #expect(ImagesStub.requests.count == 3)
+            #expect(ImagesStub.requests.allSatisfy {
+                $0.method == "POST" && $0.url.path == "/v1/images/generations"
+            })
+            #expect(results.map(\.index) == [0, 1, 2])
+            for result in results {
+                let index = result.index
+                #expect(result.job.request.prompt == jobs[index].request.prompt)
+                #expect(result.job.out == "\(index).png")
+                if status == 200 {
+                    let value = try result.outcome.get()
+                    #expect(value.images.map(\.data) == [Data([UInt8(round), UInt8(index), 2])])
+                    #expect(value.size == sizes[index])
+                    #expect(value.quality == qualities[index])
+                    #expect(value.requestID == "req_\(round)_\(index)")
+                } else {
+                    do {
+                        _ = try result.outcome.get()
+                        Issue.record("expected an API error")
+                    } catch let ImageGenerationError.api(error) {
+                        #expect(error.statusCode == 400)
+                        #expect(error.message == "bad job \(index)")
+                        #expect(error.type == "invalid_request_error")
+                        #expect(error.code == "invalid_size")
+                        #expect(error.requestID == "req_\(round)_\(index)")
+                    }
+                }
+            }
         }
     }
 
