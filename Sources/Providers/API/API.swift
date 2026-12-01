@@ -49,7 +49,9 @@ open class API: @unchecked Sendable {
     /// history chaining and/or OpenAI-routable response ids.
     open var statePolicy: ConversationStatePolicy { .stateless }
 
-    public lazy var encoder = {
+    // Initialize coders before this provider can be shared by concurrent requests.
+    // Configure or replace them before starting requests.
+    public var encoder = {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = JSONEncoder.KeyEncodingStrategy.custom { codingPath in
             guard let last = codingPath.last else { return AnyKey(stringValue: "") }
@@ -77,7 +79,7 @@ open class API: @unchecked Sendable {
         return encoder
     }()
 
-    public lazy var decoder = {
+    public var decoder = {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = JSONDecoder.KeyDecodingStrategy.custom { codingPath in
             guard let last = codingPath.last else { return AnyKey(stringValue: "") }
