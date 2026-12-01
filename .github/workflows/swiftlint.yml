@@ -23,23 +23,59 @@ jobs:
     # with any fixes the new rules require. The local pre-commit hook
     # (scripts/hooks/pre-commit) uses the developer's brew install, which
     # may drift from this pin.
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    # The native binary needs SourceKit and libxml2.so.2. The pinned Swift
+    # image provides both, including when ubuntu-latest moves to a newer OS.
+    container: swift:6.4.2-noble
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
+      - name: Install download tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl unzip
       - name: Install SwiftLint ${{ env.SWIFTLINT_VERSION }}
-        # Portable release binary, unzipped into $RUNNER_TEMP and prepended
-        # to PATH via $GITHUB_PATH so it wins over any Homebrew SwiftLint
-        # preinstalled on the runner image. `curl -f` fails the step on a
-        # missing asset instead of unzipping an error page.
+        # Use the SourceKit-enabled binary from the pinned Linux release:
+        # swiftlint-static skips the enabled statement_position rule in 0.63.2.
+        # Install in $RUNNER_TEMP and add to PATH via $GITHUB_PATH.
+        # `curl -f` fails on a missing asset instead of unzipping an error page.
         run: |
           curl -fsSL -o "$RUNNER_TEMP/swiftlint.zip" \
-            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip"
+            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/swiftlint_linux_amd64.zip"
           mkdir -p "$RUNNER_TEMP/swiftlint"
-          unzip -oq "$RUNNER_TEMP/swiftlint.zip" -d "$RUNNER_TEMP/swiftlint"
+          unzip -oq "$RUNNER_TEMP/swiftlint.zip" swiftlint -d "$RUNNER_TEMP/swiftlint"
+          chmod +x "$RUNNER_TEMP/swiftlint/swiftlint"
           echo "$RUNNER_TEMP/swiftlint" >> "$GITHUB_PATH"
+          swift_bin="$(readlink -f "$(command -v swift)")"
+          sourcekit_path="$(dirname "$(dirname "$swift_bin")")/lib/libsourcekitdInProc.so"
+          test -r "$sourcekit_path"
+          echo "LINUX_SOURCEKIT_LIB_PATH=$sourcekit_path" >> "$GITHUB_ENV"
+          # Keep language-version checks aligned with the package minimum.
+          swift_version="$(sed -n 's|^// swift-tools-version: ||p' Package.swift)"
+          [[ "$swift_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          echo "SWIFTLINT_SWIFT_VERSION=$swift_version" >> "$GITHUB_ENV"
       - name: SwiftLint version
         # Doubles as a sanity check that the pinned binary is on PATH.
-        run: swiftlint --version
+        run: |
+          version="$(swiftlint --version)"
+          echo "$version"
+          test "$version" = "$SWIFTLINT_VERSION"
+      - name: Verify SourceKit rule support
+        # This deliberate violation must fail with statement_position, not
+        # pass with a warning that the SourceKit rule was skipped.
+        run: |
+          status=0
+          printf 'if true {\n}\nelse {\n}\n' | \
+            swiftlint lint --strict --quiet --no-cache --only-rule statement_position --use-stdin \
+            > "$RUNNER_TEMP/sourcekit-probe.txt" 2>&1 || status=$?
+          if [ "$status" -ne 2 ] || ! grep -q 'error: Statement Position Violation:.*(statement_position)' \
+            "$RUNNER_TEMP/sourcekit-probe.txt"; then
+            cat "$RUNNER_TEMP/sourcekit-probe.txt"
+            echo "SwiftLint failed to enforce the SourceKit statement_position rule"
+            exit 1
+          fi
       - name: Lint
         run: swiftlint lint --strict --quiet
