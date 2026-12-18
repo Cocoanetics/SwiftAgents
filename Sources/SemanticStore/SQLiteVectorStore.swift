@@ -127,8 +127,11 @@ public final class SQLiteVectorStore {
     }
 
     /// Replaces the chunks of (`path`, `source`) with `chunks` in one
-    /// transaction across `chunks`, `vec_chunks`, and `fts_chunks`.
+    /// transaction across `chunks`, `vec_chunks`, and `fts_chunks`. Drops the
+    /// document's recorded hash first, so a stale one can never vouch for the
+    /// new content — callers that know the new hash record it afterwards.
     private func writeChunks(_ chunks: [EmbeddedChunk], path: String, source: String) throws -> Int {
+        try database.execute("DELETE FROM files WHERE path = ? AND source = ?;", [.text(path), .text(source)])
         guard let first = chunks.first else {
             try deleteChunks(path: path, source: source)   // nothing to store → clear prior
             return 0

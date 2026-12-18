@@ -503,9 +503,11 @@ struct SQLiteVectorStoreTests {
         #expect(files.first?.hash == "abc123")
         #expect(files.first?.size == "alphabeta".utf8.count)
 
-        // Re-indexing replaces; a mismatched width is rejected.
+        // Re-indexing replaces — and, without a new hash, forgets the stale
+        // one; a mismatched width is rejected.
         try store.indexChunks([EmbeddedChunk(text: "gamma", embedding: [0, 0, 1, 0])], path: "doc.md", source: "wiki")
         #expect(try store.count() == 1)
+        #expect(try store.storedFiles(source: "wiki").isEmpty)
         #expect(throws: SQLiteVectorStoreError.self) {
             try store.indexChunks([EmbeddedChunk(text: "x", embedding: [1, 0])], path: "x.md")
         }
@@ -528,6 +530,12 @@ struct SQLiteVectorStoreTests {
         #expect(notes.first?.hash == fnv1aHash(content.utf8))
         #expect(notes.first?.size == content.utf8.count)
         #expect(try store.storedFiles().map(\.source) == ["notes", "other"])
+
+        // Replacing the file's chunks directly drops its hash, so indexFile
+        // re-indexes the (unchanged) file instead of trusting the stale hash.
+        try await store.indexText("something else", path: path, source: "notes")
+        #expect(try store.storedFiles(source: "notes").isEmpty)
+        #expect(try await store.indexFile(at: path, source: "notes") == .indexed(chunks: 1))
     }
 
     @Test("a vec0 index without the source column is migrated on open")
