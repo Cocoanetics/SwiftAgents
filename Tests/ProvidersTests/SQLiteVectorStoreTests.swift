@@ -447,6 +447,145 @@ struct SQLiteVectorStoreTests {
         #expect(onlySessions.map(\.path) == ["s.md"])
     }
 
+    @Test("a rare source still fills topN — the filter runs inside the KNN")
+    func sourceFilterRunsInsideKNN() async throws {
+        let store = try SQLiteVectorStore(embeddingProvider: StubEmbeddingProvider(table: ["cats": [1, 0, 0, 0]]))
+        // 40 "memory" chunks sit right on the query; the 3 "sessions" chunks are
+        // farther away than all of them, so a post-filtered KNN finds none.
+        for index in 0 ..< 40 {
+            try store.indexChunks(
+                [EmbeddedChunk(text: "memory cats \(index)", embedding: [1, 0.01 * Double(index), 0, 0])],
+                path: "m\(index).md", source: "memory"
+            )
+        }
+        for index in 0 ..< 3 {
+            try store.indexChunks(
+                [EmbeddedChunk(text: "session cats \(index)", embedding: [0.2, 1, Double(index), 0])],
+                path: "s\(index).md", source: "sessions"
+            )
+        }
+
+        let vector = try await store.search(text: "cats", topN: 2, sources: ["sessions"])
+        #expect(vector.count == 2)
+        #expect(vector.allSatisfy { $0.source == "sessions" })
+
+        let keyword = try store.keywordSearch("\"cats\"", topN: 2, sources: ["sessions"])
+        #expect(keyword.count == 2)
+        #expect(keyword.allSatisfy { $0.source == "sessions" })
+
+        let hybrid = try await store.hybridSearch(text: "cats", topN: 3, oversample: 1, sources: ["sessions"])
+        #expect(hybrid.count == 3)
+        #expect(hybrid.allSatisfy { $0.source == "sessions" })
+
+        #expect(try await store.search(text: "cats", topN: 2, sources: []).isEmpty)
+
+        // Multi-value IN lists filter inside the KNN too.
+        try store.indexChunks(
+            [EmbeddedChunk(text: "note cats", embedding: [0.1, 1, 5, 0])], path: "n.md", source: "notes"
+        )
+        let several = try await store.search(text: "cats", topN: 4, sources: ["sessions", "notes"])
+        #expect(several.count == 4)
+        #expect(Set(several.map(\.source)) == ["sessions", "notes"])
+    }
+
+    // MARK: - Precomputed embeddings + file bookkeeping (offline)
+
+    @Test("indexChunks stores precomputed vectors without embedding")
+    func indexChunksSkipsEmbedding() async throws {
+        let provider = StubEmbeddingProvider(table: ["near alpha": [0.95, 0.05, 0, 0]])
+        let store = try SQLiteVectorStore(embeddingProvider: provider)
+
+        let stored = try store.indexChunks([
+            EmbeddedChunk(text: "alpha", embedding: [1, 0, 0, 0], startLine: 1, endLine: 2),
+            EmbeddedChunk(text: "beta", embedding: [0, 1, 0, 0], startLine: 3, endLine: 4)
+        ], path: "doc.md", source: "wiki", hash: "abc123")
+        #expect(stored == 2)
+        #expect(provider.callCount == 0)
+        #expect(try store.count() == 2)
+
+        let results = try await store.search(text: "near alpha", topN: 1)
+        #expect(results.first?.citation == "wiki:doc.md:1:2")
+
+        let files = try store.storedFiles(source: "wiki")
+        #expect(files.map(\.path) == ["doc.md"])
+        #expect(files.first?.hash == "abc123")
+        #expect(files.first?.size == "alphabeta".utf8.count)
+
+        // Re-indexing replaces — and, without a new hash, blanks the stale
+        // one; a mismatched width is rejected.
+        try store.indexChunks([EmbeddedChunk(text: "gamma", embedding: [0, 0, 1, 0])], path: "doc.md", source: "wiki")
+        #expect(try store.count() == 1)
+        #expect(try store.storedFiles(source: "wiki").map(\.hash) == [""])
+        #expect(throws: SQLiteVectorStoreError.self) {
+            try store.indexChunks([EmbeddedChunk(text: "x", embedding: [1, 0])], path: "x.md")
+        }
+    }
+
+    @Test("storedFiles exposes the hashes indexFile recorded")
+    func storedFilesReportsIndexedFiles() async throws {
+        let store = try SQLiteVectorStore(embeddingProvider: StubEmbeddingProvider(fallback: [1, 0, 0, 0]))
+        let path = Self.tempPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let content = "hello world"
+        try content.write(toFile: path, atomically: true, encoding: .utf8)
+
+        try await store.indexFile(at: path, source: "notes")
+        try store.indexChunks([], path: "empty.md", source: "other", hash: "h")
+
+        let notes = try store.storedFiles(source: "notes")
+        #expect(notes.count == 1)
+        #expect(notes.first?.path == path)
+        #expect(notes.first?.hash == fnv1aHash(content.utf8))
+        #expect(notes.first?.size == content.utf8.count)
+        #expect(try store.storedFiles().map(\.source) == ["notes", "other"])
+
+        // Replacing the file's chunks directly blanks its hash, so indexFile
+        // re-indexes the (unchanged) file instead of trusting the stale hash.
+        try await store.indexText("something else", path: path, source: "notes")
+        #expect(try store.storedFiles(source: "notes").map(\.hash) == [""])
+        #expect(try await store.indexFile(at: path, source: "notes") == .indexed(chunks: 1))
+
+        // The row survives the blanked hash, so sync still prunes the document.
+        try await store.indexText("replaced again", path: path, source: "notes")
+        let summary = try await store.sync(files: [], source: "notes")
+        #expect(summary.removed == 1)
+        #expect(try store.storedFiles(source: "notes").isEmpty)
+        #expect(try store.count() == 0)
+    }
+
+    @Test("a vec0 index without the source column is migrated on open")
+    func legacyVectorTableIsMigrated() async throws {
+        let path = Self.tempPath("sqlite")
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let stub = StubEmbeddingProvider(table: ["cats": [1, 0, 0, 0]])
+
+        do {
+            let store = try SQLiteVectorStore(storage: .file(path), embeddingProvider: stub)
+            try store.indexChunks([EmbeddedChunk(text: "m", embedding: [1, 0, 0, 0])], path: "m.md", source: "memory")
+            try store.indexChunks([EmbeddedChunk(text: "s", embedding: [0, 1, 0, 0])], path: "s.md", source: "sessions")
+            // Stage the pre-metadata schema: same vectors, no `source` column.
+            try store.database.execute(
+                """
+                CREATE TABLE legacy AS SELECT chunk_id, embedding FROM vec_chunks;
+                DROP TABLE vec_chunks;
+                CREATE VIRTUAL TABLE vec_chunks USING vec0(
+                    chunk_id INTEGER PRIMARY KEY,
+                    embedding float[4] distance_metric=cosine
+                );
+                INSERT INTO vec_chunks(chunk_id, embedding) SELECT chunk_id, embedding FROM legacy;
+                DROP TABLE legacy;
+                """
+            )
+        }
+
+        let reopened = try SQLiteVectorStore(storage: .file(path), embeddingProvider: stub)
+        #expect(try reopened.count() == 2)
+        let sessions = try await reopened.search(text: "cats", topN: 1, sources: ["sessions"])
+        #expect(sessions.map(\.path) == ["s.md"])
+        let all = try await reopened.search(text: "cats", topN: 1)
+        #expect(all.map(\.path) == ["m.md"])
+    }
+
     // MARK: - Persistence (offline)
 
     @Test("embeddings persist to a file and survive reopening")
