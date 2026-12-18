@@ -38,6 +38,8 @@ public struct EmbeddedChunk: Sendable {
 public struct StoredFile: Equatable, Sendable {
     public let path: String
     public let source: String
+    /// Empty when the document's chunks were replaced without a hash (e.g. a
+    /// direct `indexText`), i.e. its indexed content is of unknown freshness.
     public let hash: String
     /// The file's modification date for ``SQLiteVectorStore/indexFile(at:source:workspaceDir:)``,
     /// the indexing time for ``SQLiteVectorStore/indexChunks(_:path:source:hash:)``.

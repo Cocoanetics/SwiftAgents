@@ -503,11 +503,11 @@ struct SQLiteVectorStoreTests {
         #expect(files.first?.hash == "abc123")
         #expect(files.first?.size == "alphabeta".utf8.count)
 
-        // Re-indexing replaces — and, without a new hash, forgets the stale
+        // Re-indexing replaces — and, without a new hash, blanks the stale
         // one; a mismatched width is rejected.
         try store.indexChunks([EmbeddedChunk(text: "gamma", embedding: [0, 0, 1, 0])], path: "doc.md", source: "wiki")
         #expect(try store.count() == 1)
-        #expect(try store.storedFiles(source: "wiki").isEmpty)
+        #expect(try store.storedFiles(source: "wiki").map(\.hash) == [""])
         #expect(throws: SQLiteVectorStoreError.self) {
             try store.indexChunks([EmbeddedChunk(text: "x", embedding: [1, 0])], path: "x.md")
         }
@@ -531,11 +531,18 @@ struct SQLiteVectorStoreTests {
         #expect(notes.first?.size == content.utf8.count)
         #expect(try store.storedFiles().map(\.source) == ["notes", "other"])
 
-        // Replacing the file's chunks directly drops its hash, so indexFile
+        // Replacing the file's chunks directly blanks its hash, so indexFile
         // re-indexes the (unchanged) file instead of trusting the stale hash.
         try await store.indexText("something else", path: path, source: "notes")
-        #expect(try store.storedFiles(source: "notes").isEmpty)
+        #expect(try store.storedFiles(source: "notes").map(\.hash) == [""])
         #expect(try await store.indexFile(at: path, source: "notes") == .indexed(chunks: 1))
+
+        // The row survives the blanked hash, so sync still prunes the document.
+        try await store.indexText("replaced again", path: path, source: "notes")
+        let summary = try await store.sync(files: [], source: "notes")
+        #expect(summary.removed == 1)
+        #expect(try store.storedFiles(source: "notes").isEmpty)
+        #expect(try store.count() == 0)
     }
 
     @Test("a vec0 index without the source column is migrated on open")
