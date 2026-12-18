@@ -33,11 +33,8 @@ public final class SQLiteVectorStore {
         case file(String)
     }
 
-    /// Candidate over-sampling factor for searches that post-filter by source
-    /// (so the cut to `topN` still has enough survivors), matching openclaw's 8×.
-    private static let filterOversample = 8
-
-    private let database: SQLiteDatabase
+    /// Internal (not private) so tests can stage legacy schemas.
+    let database: SQLiteDatabase
     private let embeddingProvider: EmbeddingProvider
     /// Fixed once the first vector is indexed (or recovered on reopen).
     private var dimensions: Int?
@@ -72,6 +69,7 @@ public final class SQLiteVectorStore {
         self.database = try SQLiteDatabase(location)
         try ensureBaseSchema()
         self.dimensions = try Self.readConfiguredDimensions(database)
+        try migrateVectorSchemaIfNeeded()
         try checkEmbeddingFingerprint()
     }
 
@@ -91,13 +89,47 @@ public final class SQLiteVectorStore {
     public func indexText(_ text: String, path: String, source: String = "memory") async throws -> Int {
         // Embed first (the only async work), then write synchronously — keeps
         // the non-Sendable SQLite handles off the await path.
-        var pending: [(chunk: LineChunk, embedding: Vector)] = []
+        var pending: [EmbeddedChunk] = []
         for chunk in LineChunker.chunk(text) {
             guard let embedding = try await embeddingProvider.embedding(for: chunk.text, role: .document)
             else { continue }
-            pending.append((chunk, embedding))
+            pending.append(EmbeddedChunk(
+                text: chunk.text, embedding: embedding, startLine: chunk.startLine, endLine: chunk.endLine
+            ))
         }
-        guard let first = pending.first else {
+        return try writeChunks(pending, path: path, source: source)
+    }
+
+    /// Stores already-embedded `chunks` under (`path`, `source`) without
+    /// calling the embedding provider — e.g. to migrate an existing index.
+    /// The vectors must come from the same model (and task-prefix format) as
+    /// this store's provider, or similarity against embedded queries is
+    /// meaningless. Re-indexing the same (`path`, `source`) replaces its
+    /// previous chunks. When `hash` is given it is recorded as the document's
+    /// content hash (see ``storedFiles(source:)``). Returns the number of
+    /// chunks stored.
+    @discardableResult
+    public func indexChunks(
+        _ chunks: [EmbeddedChunk],
+        path: String,
+        source: String = "memory",
+        hash: String? = nil
+    ) throws -> Int {
+        let count = try writeChunks(chunks, path: path, source: source)
+        if let hash {
+            let size = chunks.reduce(0) { $0 + $1.text.utf8.count }
+            try upsertFile(
+                path: path, source: source, hash: hash,
+                mtime: Int(Date().timeIntervalSince1970), size: size
+            )
+        }
+        return count
+    }
+
+    /// Replaces the chunks of (`path`, `source`) with `chunks` in one
+    /// transaction across `chunks`, `vec_chunks`, and `fts_chunks`.
+    private func writeChunks(_ chunks: [EmbeddedChunk], path: String, source: String) throws -> Int {
+        guard let first = chunks.first else {
             try deleteChunks(path: path, source: source)   // nothing to store → clear prior
             return 0
         }
@@ -114,30 +146,30 @@ public final class SQLiteVectorStore {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                 """)
             let insertVector = try SQLiteStatement(
-                database, "INSERT INTO vec_chunks(chunk_id, embedding) VALUES (?, ?);"
+                database, "INSERT INTO vec_chunks(chunk_id, embedding, source) VALUES (?, ?, ?);"
             )
             let insertText = try SQLiteStatement(
                 database, "INSERT INTO fts_chunks(rowid, text) VALUES (?, ?);"
             )
-            for entry in pending {
-                guard entry.embedding.count == dimensions else {
-                    throw SQLiteVectorStoreError.dimensionMismatch(expected: dimensions, got: entry.embedding.count)
+            for chunk in chunks {
+                guard chunk.embedding.count == dimensions else {
+                    throw SQLiteVectorStoreError.dimensionMismatch(expected: dimensions, got: chunk.embedding.count)
                 }
                 try insertChunk.bind([
                     .text(path), .text(source),
-                    .integer(Int64(entry.chunk.startLine)), .integer(Int64(entry.chunk.endLine)),
-                    .text(fnv1aHash(entry.chunk.text.utf8)), .text(model),
-                    .text(entry.chunk.text), .integer(Int64(now))
+                    .integer(Int64(chunk.startLine)), .integer(Int64(chunk.endLine)),
+                    .text(fnv1aHash(chunk.text.utf8)), .text(model),
+                    .text(chunk.text), .integer(Int64(now))
                 ])
                 _ = try insertChunk.step()
                 insertChunk.reset()
 
                 let id = database.lastInsertRowID
-                try insertVector.bind([.integer(id), .blob(Self.packedFloat32(entry.embedding))])
+                try insertVector.bind([.integer(id), .blob(Self.packedFloat32(chunk.embedding)), .text(source)])
                 _ = try insertVector.step()
                 insertVector.reset()
 
-                try insertText.bind([.integer(id), .text(entry.chunk.text)])
+                try insertText.bind([.integer(id), .text(chunk.text)])
                 _ = try insertText.step()
                 insertText.reset()
             }
@@ -146,7 +178,7 @@ public final class SQLiteVectorStore {
             try? database.execute("ROLLBACK;")
             throw error
         }
-        return pending.count
+        return chunks.count
     }
 
     /// Indexes a file on disk, skipping it when its content hash is unchanged
@@ -212,8 +244,7 @@ public final class SQLiteVectorStore {
     public func search(text: String, topN: Int, sources: [String]? = nil) async throws -> [MemoryMatch] {
         guard topN > 0, dimensions != nil,
               let query = try await embeddingProvider.embedding(for: text, role: .query) else { return [] }
-        let candidates = try vectorCandidates(query, limit: candidateLimit(topN, sources))
-        return Array(try hydrate(candidates, sources: sources).prefix(topN))
+        return try hydrate(try vectorCandidates(query, limit: topN, sources: sources))
     }
 
     /// The `topN` chunks matching the FTS5 `query` (caller supplies valid FTS5
@@ -221,8 +252,7 @@ public final class SQLiteVectorStore {
     /// `sources`.
     public func keywordSearch(_ query: String, topN: Int, sources: [String]? = nil) throws -> [MemoryMatch] {
         guard topN > 0, dimensions != nil else { return [] }
-        let candidates = try keywordCandidates(matching: query, limit: candidateLimit(topN, sources))
-        return Array(try hydrate(candidates, sources: sources).prefix(topN))
+        return try hydrate(try keywordCandidates(matching: query, limit: topN, sources: sources))
     }
 
     /// Hybrid search: fuse semantic (vec0 cosine) and lexical (FTS5 bm25)
@@ -244,11 +274,11 @@ public final class SQLiteVectorStore {
 
         var keyword: [(id: Int64, score: Double)] = []
         if let ftsQuery = Self.buildFTSQuery(text) {
-            keyword = (try? keywordCandidates(matching: ftsQuery, limit: limit)) ?? []
+            keyword = (try? keywordCandidates(matching: ftsQuery, limit: limit, sources: sources)) ?? []
         }
         var vector: [(id: Int64, score: Double)] = []
         if let query = try await embeddingProvider.embedding(for: text, role: .query) {
-            vector = try vectorCandidates(query, limit: limit)
+            vector = try vectorCandidates(query, limit: limit, sources: sources)
         }
 
         var fused: [Int64: (vector: Double, text: Double)] = [:]
@@ -258,9 +288,7 @@ public final class SQLiteVectorStore {
         let ranked = fused
             .map { (id: $0.key, score: vectorWeight * $0.value.vector + textWeight * $0.value.text) }
             .sorted { $0.score != $1.score ? $0.score > $1.score : $0.id < $1.id }
-        // No filter → cut early; filtering needs the full list before the cut.
-        let candidates = sources == nil ? Array(ranked.prefix(topN)) : ranked
-        return Array(try hydrate(candidates, sources: sources).prefix(topN))
+        return try hydrate(Array(ranked.prefix(topN)))
     }
 
     /// Multi-query search fused with Reciprocal Rank Fusion. Every `vector` query
@@ -285,24 +313,24 @@ public final class SQLiteVectorStore {
         sources: [String]? = nil
     ) async throws -> [MemoryMatch] {
         guard topN > 0, dimensions != nil else { return [] }
-        let limit = candidateLimit(topN * max(1, oversample), sources)
+        let limit = topN * max(1, oversample)
 
         var lists: [(items: [Int64], weight: Double)] = []
         for (index, text) in vectorQueries.enumerated() {
             guard let query = try await embeddingProvider.embedding(for: text, role: .query) else { continue }
-            let ids = try vectorCandidates(query, limit: limit).map(\.id)
+            let ids = try vectorCandidates(query, limit: limit, sources: sources).map(\.id)
             lists.append((ids, index == 0 ? originalWeight : expansionWeight))
         }
         for (index, text) in keywordQueries.enumerated() {
             guard let ftsQuery = Self.buildFTSQuery(text) else { continue }
-            let ids = ((try? keywordCandidates(matching: ftsQuery, limit: limit)) ?? []).map(\.id)
+            let ids = ((try? keywordCandidates(matching: ftsQuery, limit: limit, sources: sources)) ?? [])
+                .map(\.id)
             lists.append((ids, index == 0 ? originalWeight : expansionWeight))
         }
         guard !lists.isEmpty else { return [] }
 
         let fused = reciprocalRankFusion(lists, k: k).map { (id: $0.item, score: $0.score) }
-        let candidates = sources == nil ? Array(fused.prefix(topN)) : fused
-        return Array(try hydrate(candidates, sources: sources).prefix(topN))
+        return try hydrate(Array(fused.prefix(topN)))
     }
 
     /// Expansion-driven search: rewrites `text` into typed sub-queries via
@@ -327,7 +355,7 @@ public final class SQLiteVectorStore {
         // skip the (possibly expensive) expansion. An explicit `intent` always
         // expands — it may disambiguate a non-obvious match.
         if strongSignalGating, intent == nil, let ftsQuery = Self.buildFTSQuery(text) {
-            let probe = (try? keywordCandidates(matching: ftsQuery, limit: 2)) ?? []
+            let probe = (try? keywordCandidates(matching: ftsQuery, limit: 2, sources: sources)) ?? []
             let top = probe.first?.score ?? 0
             let second = probe.count > 1 ? probe[1].score : 0
             if top >= strongSignalMinScore, top - second >= strongSignalMinGap {
@@ -380,19 +408,22 @@ public final class SQLiteVectorStore {
 
     // MARK: - Retrieval legs
 
-    private func candidateLimit(_ topN: Int, _ sources: [String]?) -> Int {
-        sources == nil ? topN : topN * Self.filterOversample
-    }
-
-    /// `vec0` cosine KNN over the query vector; score is cosine similarity.
-    private func vectorCandidates(_ query: Vector, limit: Int) throws -> [(id: Int64, score: Double)] {
+    /// `vec0` cosine KNN over the query vector, restricted to `sources` inside
+    /// the KNN (via the `source` metadata column) so it returns up to `limit`
+    /// hits from the wanted sources; score is cosine similarity.
+    private func vectorCandidates(
+        _ query: Vector,
+        limit: Int,
+        sources: [String]?
+    ) throws -> [(id: Int64, score: Double)] {
+        guard let filter = Self.sourceFilter(sources, column: "source") else { return [] }
         let knn = try database.evaluate(
             """
             SELECT chunk_id, distance FROM vec_chunks
-            WHERE embedding MATCH ? AND k = \(limit)
+            WHERE embedding MATCH ? AND k = \(limit)\(filter.clause)
             ORDER BY distance;
             """,
-            [.blob(Self.packedFloat32(query))]
+            [.blob(Self.packedFloat32(query))] + filter.values
         )
         return (knn.first?.rows ?? []).compactMap { row -> (id: Int64, score: Double)? in
             guard case let .integer(id) = row[0] else { return nil }
@@ -400,16 +431,23 @@ public final class SQLiteVectorStore {
         }
     }
 
-    /// FTS5 `MATCH` over `query`; score is bm25 relevance normalized to `(0, 1]`.
-    private func keywordCandidates(matching query: String, limit: Int) throws -> [(id: Int64, score: Double)] {
+    /// FTS5 `MATCH` over `query`, restricted to `sources` before the `LIMIT`;
+    /// score is bm25 relevance normalized to `(0, 1]`.
+    private func keywordCandidates(
+        matching query: String,
+        limit: Int,
+        sources: [String]?
+    ) throws -> [(id: Int64, score: Double)] {
+        guard let filter = Self.sourceFilter(sources, column: "chunks.source") else { return [] }
+        let join = sources == nil ? "" : " JOIN chunks ON chunks.chunk_id = fts_chunks.rowid"
         let hits = try database.evaluate(
             """
-            SELECT rowid, rank FROM fts_chunks
-            WHERE fts_chunks MATCH ?
-            ORDER BY rank
+            SELECT fts_chunks.rowid, fts_chunks.rank FROM fts_chunks\(join)
+            WHERE fts_chunks MATCH ?\(filter.clause)
+            ORDER BY fts_chunks.rank
             LIMIT \(limit);
             """,
-            [.text(query)]
+            [.text(query)] + filter.values
         )
         return (hits.first?.rows ?? []).compactMap { row -> (id: Int64, score: Double)? in
             guard case let .integer(id) = row[0] else { return nil }
@@ -417,25 +455,35 @@ public final class SQLiteVectorStore {
         }
     }
 
+    /// An ` AND <column> IN (?, …)` clause plus its bound values for `sources`;
+    /// an empty clause for no filter, and `nil` when `sources` is empty (no
+    /// chunk can match).
+    private static func sourceFilter(
+        _ sources: [String]?,
+        column: String
+    ) -> (clause: String, values: [SQLiteValue])? {
+        guard let sources else { return ("", []) }
+        guard !sources.isEmpty else { return nil }
+        let placeholders = Array(repeating: "?", count: sources.count).joined(separator: ", ")
+        return (" AND \(column) IN (\(placeholders))", sources.map { .text($0) })
+    }
+
     // MARK: - Hydration
 
-    /// Fetches provenance + text for the matched chunk ids, optionally dropping
-    /// chunks outside `sources`, and re-assembles them in the engine's order.
-    private func hydrate(_ ordered: [(id: Int64, score: Double)], sources: [String]?) throws -> [MemoryMatch] {
+    /// Fetches provenance + text for the matched chunk ids and re-assembles
+    /// them in the engine's order.
+    private func hydrate(_ ordered: [(id: Int64, score: Double)]) throws -> [MemoryMatch] {
         guard !ordered.isEmpty else { return [] }
         let idList = ordered.map { String($0.id) }.joined(separator: ",")
         let rows = try database.evaluate(
             "SELECT chunk_id, path, source, start_line, end_line, text FROM chunks WHERE chunk_id IN (\(idList));"
         ).first?.rows ?? []
 
-        let allowed = sources.map(Set.init)
         var meta: [Int64: MemoryMatch] = [:]
         for row in rows {
             guard case let .integer(id) = row[0] else { continue }
-            let source = Self.string(row[2])
-            if let allowed, !allowed.contains(source) { continue }
             meta[id] = MemoryMatch(
-                path: Self.string(row[1]), source: source,
+                path: Self.string(row[1]), source: Self.string(row[2]),
                 startLine: Self.integer(row[3]), endLine: Self.integer(row[4]),
                 text: Self.string(row[5]), score: 0
             )
@@ -551,16 +599,58 @@ public final class SQLiteVectorStore {
             }
             return
         }
-        try database.execute(
-            """
-            INSERT INTO vec_config(dimensions) VALUES(\(dim));
-            CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
-                chunk_id INTEGER PRIMARY KEY,
-                embedding float[\(dim)] distance_metric=cosine
-            );
-            """
-        )
+        try database.execute("INSERT INTO vec_config(dimensions) VALUES(\(dim));")
+        try database.execute(Self.createVectorTable(dimensions: dim))
         dimensions = dim
+    }
+
+    /// `vec0` DDL. `source` is a metadata column, so source filters run inside
+    /// the KNN rather than after it (sqlite-vec ≥ 0.1.6).
+    private static func createVectorTable(dimensions dim: Int) -> String {
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
+            chunk_id INTEGER PRIMARY KEY,
+            embedding float[\(dim)] distance_metric=cosine,
+            source text
+        );
+        """
+    }
+
+    /// Rebuilds a `vec_chunks` created before the `source` metadata column
+    /// existed, copying every stored vector (no re-embedding) and taking each
+    /// chunk's source from `chunks`.
+    private func migrateVectorSchemaIfNeeded() throws {
+        guard let dim = dimensions,
+              let row = try database.evaluate(
+                  "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_chunks';"
+              ).first?.rows.first,
+              case let .text(sql) = row[0],
+              !sql.contains("source text") else { return }
+
+        try database.execute("BEGIN;")
+        do {
+            try database.execute(
+                """
+                CREATE TEMP TABLE vec_migration AS
+                    SELECT vec_chunks.chunk_id AS chunk_id, vec_chunks.embedding AS embedding,
+                           chunks.source AS source
+                    FROM vec_chunks JOIN chunks ON chunks.chunk_id = vec_chunks.chunk_id;
+                DROP TABLE vec_chunks;
+                """
+            )
+            try database.execute(Self.createVectorTable(dimensions: dim))
+            try database.execute(
+                """
+                INSERT INTO vec_chunks(chunk_id, embedding, source)
+                    SELECT chunk_id, embedding, source FROM temp.vec_migration;
+                DROP TABLE temp.vec_migration;
+                """
+            )
+            try database.execute("COMMIT;")
+        } catch {
+            try? database.execute("ROLLBACK;")
+            throw error
+        }
     }
 
     private static func readConfiguredDimensions(_ database: SQLiteDatabase) throws -> Int? {
@@ -684,12 +774,12 @@ public final class SQLiteVectorStore {
         }
     }
 
-    private static func integer(_ value: SQLiteValue) -> Int {
+    static func integer(_ value: SQLiteValue) -> Int {
         if case let .integer(number) = value { return Int(number) }
         return 0
     }
 
-    private static func string(_ value: SQLiteValue) -> String {
+    static func string(_ value: SQLiteValue) -> String {
         if case let .text(text) = value { return text }
         return ""
     }
