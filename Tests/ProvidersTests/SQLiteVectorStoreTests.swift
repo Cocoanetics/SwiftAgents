@@ -478,6 +478,14 @@ struct SQLiteVectorStoreTests {
         #expect(hybrid.allSatisfy { $0.source == "sessions" })
 
         #expect(try await store.search(text: "cats", topN: 2, sources: []).isEmpty)
+
+        // Multi-value IN lists filter inside the KNN too.
+        try store.indexChunks(
+            [EmbeddedChunk(text: "note cats", embedding: [0.1, 1, 5, 0])], path: "n.md", source: "notes"
+        )
+        let several = try await store.search(text: "cats", topN: 4, sources: ["sessions", "notes"])
+        #expect(several.count == 4)
+        #expect(Set(several.map(\.source)) == ["sessions", "notes"])
     }
 
     // MARK: - Precomputed embeddings + file bookkeeping (offline)
